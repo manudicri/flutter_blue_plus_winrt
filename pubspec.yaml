@@ -1,7 +1,7 @@
 name: flutter_blue_plus_winrt
 description: Windows implementation of the flutter_blue_plus plugin.
-version: 0.0.20
-homepage: https://github.com/chan150/flutter_blue_plus_winrt
+version: 0.0.20+praisetune.1
+homepage: https://github.com/manudicri/flutter_blue_plus_winrt
 
 environment:
   sdk: ^3.0.0
@@ -10,7 +10,12 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  flutter_blue_plus_platform_interface: ">=9.0.0"
+  # Upstream requires >=9.0.0, which forces flutter_blue_plus 2.x. Nothing in
+  # this package uses anything added after 7.0.0 (the two changes between the
+  # two versions are a reordered named-parameter list and BmSetOptionsRequest
+  # fields becoming nullable), so the range is widened to keep working with
+  # flutter_blue_plus 1.36.x, which is still BSD-3 licensed.
+  flutter_blue_plus_platform_interface: '>=7.0.0 <10.0.0'
 
 dev_dependencies:
   flutter_test:

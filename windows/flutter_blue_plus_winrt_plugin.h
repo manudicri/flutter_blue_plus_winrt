@@ -7,8 +7,10 @@
 #include <winrt/Windows.Devices.Bluetooth.Advertisement.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
+#include <winrt/Windows.Devices.Radios.h>
 #include <winrt/Windows.Foundation.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,6 +24,43 @@ namespace flutter_blue_plus_winrt {
 struct SubscribedCharacteristic {
     winrt::Windows::Foundation::IInspectable characteristic = nullptr;
     winrt::event_token token;
+};
+
+// One `withMsd` entry of BmScanSettings: match `data` against the payload of
+// manufacturer id `manufacturer_id`, ignoring the bits cleared in `mask`.
+struct MsdFilter {
+    uint16_t manufacturer_id = 0;
+    std::vector<uint8_t> data;
+    std::vector<uint8_t> mask;
+};
+
+// One `withServiceData` entry of BmScanSettings.
+struct ServiceDataFilter {
+    std::string service_uuid;
+    std::vector<uint8_t> data;
+    std::vector<uint8_t> mask;
+};
+
+// The subset of BmScanSettings that Windows has to honour in software.
+//
+// Android hands these to the platform scanner as a list of ScanFilters, which
+// are OR-ed together; Windows' BluetoothLEAdvertisementFilter can only express
+// a single pattern, so the same OR semantics are reproduced here in
+// `MatchesScanFilters`. When every list is empty, nothing is filtered out.
+struct ScanFilters {
+    std::vector<std::string> with_services;
+    std::vector<std::string> with_remote_ids;
+    std::vector<std::string> with_names;
+    std::vector<std::string> with_keywords;
+    std::vector<MsdFilter> with_msd;
+    std::vector<ServiceDataFilter> with_service_data;
+    bool continuous_updates = false;
+    int continuous_divisor = 1;
+
+    bool Empty() const {
+        return with_services.empty() && with_remote_ids.empty() &&
+               with_names.empty() && with_msd.empty() && with_service_data.empty();
+    }
 };
 
 class FlutterBluePlusWinrtPlugin : public flutter::Plugin {
@@ -64,6 +103,23 @@ class FlutterBluePlusWinrtPlugin : public flutter::Plugin {
   
   std::map<std::string, std::map<flutter::EncodableValue, flutter::EncodableValue>> scan_results_cache_{};
 
+  // --- Scanning (guarded by scan_mutex_) ---
+  std::mutex scan_mutex_;
+  ScanFilters scan_filters_{};
+  // Raw payload of the last advertisement seen per device, used to drop
+  // duplicates when continuousUpdates is off (same as the Android backend).
+  std::map<std::string, std::vector<uint8_t>> last_advertisement_{};
+  // Advertisements seen per device, used to apply continuousDivisor.
+  std::map<std::string, uint64_t> scan_counts_{};
+
+  // --- Adapter (radio) state ---
+  // Windows has no "adapter state" API; the Bluetooth Radio is the closest
+  // equivalent, and its StateChanged event is what feeds OnAdapterStateChanged.
+  std::mutex radio_mutex_;
+  winrt::Windows::Devices::Radios::Radio bluetooth_radio_{ nullptr };
+  winrt::event_token radio_state_token_{};
+  int last_adapter_state_ = -1;
+
   // Map to store event tokens and characteristic objects for notifications
   std::map<std::string, SubscribedCharacteristic> subscribed_characteristics_{};
 
@@ -103,6 +159,41 @@ class FlutterBluePlusWinrtPlugin : public flutter::Plugin {
 
   winrt::fire_and_forget GetAdapterStateAsync(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
+  winrt::fire_and_forget IsSupportedAsync(
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
+  winrt::fire_and_forget GetAdapterNameAsync(
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
+  // Turns the Bluetooth radio on (`on == true`) or off, and reports the
+  // outcome through OnTurnOnResponse, which FlutterBluePlus.turnOn() awaits.
+  winrt::fire_and_forget SetRadioStateAsync(
+      bool on,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+
+  // Finds the Bluetooth radio and subscribes to its StateChanged event.
+  // Safe to call repeatedly: a radio that appears later (a USB dongle being
+  // plugged in) is picked up on the next call.
+  winrt::Windows::Foundation::IAsyncOperation<winrt::Windows::Devices::Radios::Radio> AcquireRadioAsync();
+
+  winrt::fire_and_forget InitializeRadioAsync();
+
+  // Called by RegisterWithRegistrar once `channel_` exists, so the first
+  // adapter state can actually be delivered.
+  void StartRadioWatch();
+
+  void OnRadioStateChanged(
+      const winrt::Windows::Devices::Radios::Radio&,
+      const winrt::Windows::Foundation::IInspectable&);
+
+  // Emits OnAdapterStateChanged, skipping repeats of the current state.
+  void PublishAdapterState(int adapter_state);
+
+  // Applies the BmScanSettings filters to one accumulated advertisement.
+  bool MatchesScanFilters(
+      const std::string& remote_id,
+      const std::map<flutter::EncodableValue, flutter::EncodableValue>& advertisement);
 
   winrt::fire_and_forget GetBondedDevicesAsync(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);

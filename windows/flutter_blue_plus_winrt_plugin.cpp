@@ -113,6 +113,38 @@ std::string to_uuid_string(const winrt::guid& uuid) {
     return full_uuid;
 }
 
+// Expands the 16- and 32-bit shorthands into the full 128-bit lowercase form,
+// so UUIDs coming from Dart (Guid.str) and from WinRT (to_uuid_string) can be
+// compared as plain strings.
+std::string normalize_uuid(const std::string& uuid_str) {
+    std::string full = uuid_str;
+    std::transform(full.begin(), full.end(), full.begin(),
+                   [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+
+    if (full.length() == 4) {
+        return "0000" + full + "-0000-1000-8000-00805f9b34fb";
+    }
+    if (full.length() == 8) {
+        return full + "-0000-1000-8000-00805f9b34fb";
+    }
+    return full;
+}
+
+// Bluetooth's "data + mask" match: every bit that `mask` keeps must be equal.
+// An empty mask means "compare every byte", matching the Android backend.
+bool matches_masked(const std::vector<uint8_t>& target,
+                    const std::vector<uint8_t>& data,
+                    const std::vector<uint8_t>& mask) {
+    if (data.empty()) return true;             // filter on id only
+    if (target.size() < data.size()) return false;
+
+    for (size_t i = 0; i < data.size(); ++i) {
+        uint8_t m = (i < mask.size()) ? mask[i] : 0xFF;
+        if (((target[i] ^ data[i]) & m) != 0) return false;
+    }
+    return true;
+}
+
 winrt::guid parse_uuid(const std::string& uuid_str) {
     std::string full_uuid = uuid_str;
     if (full_uuid.length() == 4) {
@@ -489,6 +521,9 @@ void FlutterBluePlusWinrtPlugin::RegisterWithRegistrar(
             plugin_pointer->HandleMethodCall(call, std::move(result));
         });
 
+    // Only now that the channel exists can adapter state events be delivered.
+    plugin_pointer->StartRadioWatch();
+
     registrar->AddPlugin(std::move(plugin));
 }
 
@@ -499,8 +534,12 @@ FlutterBluePlusWinrtPlugin::FlutterBluePlusWinrtPlugin(flutter::PluginRegistrarW
         { this, &FlutterBluePlusWinrtPlugin::OnAdvertisementReceived });
     stopped_token_ = watcher_.Stopped(
         { this, &FlutterBluePlusWinrtPlugin::OnAdvertisementStopped });
-    
+
     PeriodicConnectionCheck();
+}
+
+void FlutterBluePlusWinrtPlugin::StartRadioWatch() {
+    InitializeRadioAsync();
 }
 
 FlutterBluePlusWinrtPlugin::~FlutterBluePlusWinrtPlugin() {
@@ -511,6 +550,16 @@ FlutterBluePlusWinrtPlugin::~FlutterBluePlusWinrtPlugin() {
     try { watcher_.Stop(); } catch (...) {}
     watcher_.Stopped(stopped_token_);
     watcher_.Received(received_token_);
+
+    // Same reasoning as the per-device handlers below: a radio state change
+    // must not be delivered to a destroyed plugin.
+    {
+        std::lock_guard<std::mutex> radio_lock(radio_mutex_);
+        if (bluetooth_radio_) {
+            try { bluetooth_radio_.StateChanged(radio_state_token_); } catch (...) {}
+            bluetooth_radio_ = nullptr;
+        }
+    }
 
     // Revoke any still-registered per-device ConnectionStatusChanged handlers
     // so a late event can't invoke OnConnectionStatusChanged on a destroyed
@@ -656,12 +705,145 @@ void FlutterBluePlusWinrtPlugin::OnAdvertisementReceived(
                     map[flutter::EncodableValue("service_uuids")] = service_uuids_list;
                 }
 
+                // Duplicate suppression, divisor and filtering, applied in the
+                // same order as the Android backend does for the same
+                // BmScanSettings. Windows' own BluetoothLEAdvertisementFilter
+                // can only express a single pattern, so this happens in
+                // software against the accumulated advertisement.
+                bool continuous_updates;
+                int continuous_divisor;
+                {
+                    std::lock_guard<std::mutex> scan_lock(scan_mutex_);
+                    continuous_updates = scan_filters_.continuous_updates;
+                    continuous_divisor = scan_filters_.continuous_divisor;
+                }
+
+                if (!continuous_updates) {
+                    std::vector<uint8_t> raw;
+                    for (const auto& section : advertisement.DataSections()) {
+                        raw.push_back(section.DataType());
+                        auto section_bytes = utils::to_vector(section.Data());
+                        raw.insert(raw.end(), section_bytes.begin(), section_bytes.end());
+                    }
+                    std::lock_guard<std::mutex> scan_lock(scan_mutex_);
+                    auto previous = last_advertisement_.find(remote_id);
+                    bool is_duplicate = previous != last_advertisement_.end() && previous->second == raw;
+                    last_advertisement_[remote_id] = std::move(raw);
+                    if (is_duplicate) co_return;
+                } else if (continuous_divisor > 1) {
+                    std::lock_guard<std::mutex> scan_lock(scan_mutex_);
+                    auto count = ++scan_counts_[remote_id];
+                    if ((count % static_cast<uint64_t>(continuous_divisor)) != 0) co_return;
+                }
+
+                if (!MatchesScanFilters(remote_id, map)) co_return;
+
                 flutter::EncodableMap response;
                 response[flutter::EncodableValue("advertisements")] = flutter::EncodableList{ flutter::EncodableValue(map) };
                 channel_->InvokeMethod("OnScanResponse", std::make_unique<flutter::EncodableValue>(response));
             }
         } catch (...) {}
     }();
+}
+
+bool FlutterBluePlusWinrtPlugin::MatchesScanFilters(
+    const std::string& remote_id,
+    const std::map<flutter::EncodableValue, flutter::EncodableValue>& advertisement) {
+
+    ScanFilters filters;
+    {
+        std::lock_guard<std::mutex> lock(scan_mutex_);
+        filters = scan_filters_;
+    }
+
+    // `withKeywords` is the one filter Android applies on top of the others
+    // rather than as an alternative to them, so it is checked separately.
+    if (!filters.with_keywords.empty()) {
+        std::string name;
+        auto it = advertisement.find(flutter::EncodableValue("adv_name"));
+        if (it != advertisement.end()) {
+            if (auto* s = std::get_if<std::string>(&it->second)) name = *s;
+        }
+        bool keyword_match = false;
+        for (const auto& keyword : filters.with_keywords) {
+            if (name.find(keyword) != std::string::npos) { keyword_match = true; break; }
+        }
+        if (!keyword_match) return false;
+    }
+
+    if (filters.Empty()) return true;
+
+    // Everything below is OR-ed together, mirroring the list of ScanFilters
+    // the Android backend hands to the platform scanner.
+    for (const auto& id : filters.with_remote_ids) {
+        std::string wanted = id;
+        std::transform(wanted.begin(), wanted.end(), wanted.begin(),
+                       [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+        if (wanted == remote_id) return true;
+    }
+
+    if (!filters.with_names.empty()) {
+        auto it = advertisement.find(flutter::EncodableValue("adv_name"));
+        if (it != advertisement.end()) {
+            if (auto* name = std::get_if<std::string>(&it->second)) {
+                for (const auto& wanted : filters.with_names) {
+                    if (wanted == *name) return true;
+                }
+            }
+        }
+    }
+
+    if (!filters.with_services.empty()) {
+        auto it = advertisement.find(flutter::EncodableValue("service_uuids"));
+        if (it != advertisement.end()) {
+            if (auto* list = std::get_if<flutter::EncodableList>(&it->second)) {
+                for (const auto& entry : *list) {
+                    auto* found = std::get_if<std::string>(&entry);
+                    if (!found) continue;
+                    std::string normalized = utils::normalize_uuid(*found);
+                    for (const auto& wanted : filters.with_services) {
+                        if (utils::normalize_uuid(wanted) == normalized) return true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!filters.with_msd.empty()) {
+        auto it = advertisement.find(flutter::EncodableValue("manufacturer_data"));
+        if (it != advertisement.end()) {
+            if (auto* msd_map = std::get_if<flutter::EncodableMap>(&it->second)) {
+                for (const auto& filter : filters.with_msd) {
+                    auto entry = msd_map->find(
+                        flutter::EncodableValue(static_cast<int64_t>(filter.manufacturer_id)));
+                    if (entry == msd_map->end()) continue;
+                    auto* payload = std::get_if<std::vector<uint8_t>>(&entry->second);
+                    if (!payload) continue;
+                    if (utils::matches_masked(*payload, filter.data, filter.mask)) return true;
+                }
+            }
+        }
+    }
+
+    if (!filters.with_service_data.empty()) {
+        auto it = advertisement.find(flutter::EncodableValue("service_data"));
+        if (it != advertisement.end()) {
+            if (auto* sd_map = std::get_if<flutter::EncodableMap>(&it->second)) {
+                for (const auto& filter : filters.with_service_data) {
+                    std::string wanted = utils::normalize_uuid(filter.service_uuid);
+                    for (const auto& entry : *sd_map) {
+                        auto* key = std::get_if<std::string>(&entry.first);
+                        auto* payload = std::get_if<std::vector<uint8_t>>(&entry.second);
+                        if (!key || !payload) continue;
+                        if (utils::normalize_uuid(*key) != wanted) continue;
+                        if (utils::matches_masked(*payload, filter.data, filter.mask)) return true;
+                    }
+                }
+            }
+        }
+    }
+
+    return false;
 }
 
 void FlutterBluePlusWinrtPlugin::OnAdvertisementStopped(
@@ -753,27 +935,123 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::GetSystemDevicesAsync(std::un
     }
 }
 
+// Maps a Windows RadioState onto BmAdapterStateEnum:
+// 0 unknown, 1 unavailable, 2 unauthorized, 3 turningOn, 4 on, 5 turningOff, 6 off
+static int RadioStateToAdapterState(RadioState state) {
+    switch (state) {
+    case RadioState::On:       return 4;
+    case RadioState::Off:      return 6;
+    // A radio disabled in Device Manager or by policy is present but unusable.
+    case RadioState::Disabled: return 6;
+    default:                   return 0;
+    }
+}
+
+winrt::Windows::Foundation::IAsyncOperation<Radio> FlutterBluePlusWinrtPlugin::AcquireRadioAsync() {
+    auto alive = is_alive_;
+    {
+        std::lock_guard<std::mutex> lock(radio_mutex_);
+        if (bluetooth_radio_) co_return bluetooth_radio_;
+    }
+
+    Radio found{ nullptr };
+
+    // Reading the state needs no permission; only changing it does, so
+    // RequestAccessAsync is deliberately left to SetRadioStateAsync. Going
+    // through the default BluetoothAdapter also avoids enumerating unrelated
+    // radios (WiFi, cellular).
+    try {
+        auto adapter = co_await BluetoothAdapter::GetDefaultAsync();
+        if (adapter) found = co_await adapter.GetRadioAsync();
+    } catch (...) {
+        found = nullptr;
+    }
+
+    if (!found) {
+        // Some machines expose the radio but no LE-capable adapter object.
+        try {
+            auto radios = co_await Radio::GetRadiosAsync();
+            for (auto radio : radios) {
+                if (radio.Kind() == RadioKind::Bluetooth) {
+                    found = radio;
+                    break;
+                }
+            }
+        } catch (...) {
+            found = nullptr;
+        }
+    }
+
+    // The plugin may have been destroyed while the lookup was in flight;
+    // registering a handler on it now would fire into freed memory.
+    if (!found || !*alive) co_return nullptr;
+
+    // Subscribe once; a second caller racing us here must not leak a handler.
+    std::lock_guard<std::mutex> lock(radio_mutex_);
+    if (!bluetooth_radio_) {
+        bluetooth_radio_ = found;
+        radio_state_token_ = found.StateChanged({ this, &FlutterBluePlusWinrtPlugin::OnRadioStateChanged });
+    }
+    co_return bluetooth_radio_;
+}
+
+winrt::fire_and_forget FlutterBluePlusWinrtPlugin::InitializeRadioAsync() {
+    auto alive = is_alive_;
+    auto radio = co_await AcquireRadioAsync();
+    if (!*alive) co_return;
+
+    co_await ui_thread_;
+    if (!*alive) co_return;
+
+    PublishAdapterState(radio ? RadioStateToAdapterState(radio.State()) : 1 /* unavailable */);
+}
+
+void FlutterBluePlusWinrtPlugin::OnRadioStateChanged(const Radio& sender, const winrt::Windows::Foundation::IInspectable&) {
+    auto state = RadioStateToAdapterState(sender.State());
+
+    [this, state, alive = is_alive_]() -> winrt::fire_and_forget {
+        try {
+            co_await ui_thread_;
+            if (!*alive) co_return;
+            PublishAdapterState(state);
+        } catch (...) {}
+    }();
+}
+
+void FlutterBluePlusWinrtPlugin::PublishAdapterState(int adapter_state) {
+    if (adapter_state == last_adapter_state_) return;
+    last_adapter_state_ = adapter_state;
+
+    if (!channel_) return;
+    flutter::EncodableMap response;
+    response[flutter::EncodableValue("adapter_state")] = flutter::EncodableValue(adapter_state);
+    channel_->InvokeMethod("OnAdapterStateChanged", std::make_unique<flutter::EncodableValue>(response));
+}
+
 winrt::fire_and_forget FlutterBluePlusWinrtPlugin::GetAdapterStateAsync(std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
     std::string error_msg;
+    auto alive = is_alive_;
     try {
-        auto radios = co_await Radio::GetRadiosAsync();
-        std::string adapter_name = "";
-        int adapter_state = 0;
-        for (auto radio : radios) {
-            if (radio.Kind() != RadioKind::Bluetooth) continue;
+        auto radio = co_await AcquireRadioAsync();
+        if (!*alive) co_return;
+
+        std::string adapter_name;
+        // No Bluetooth radio at all (a VM, a desktop without a dongle, a radio
+        // disabled by policy) is `unavailable`, not `unknown`: callers waiting
+        // for a definite adapter state would otherwise hang until they time out.
+        int adapter_state = 1;
+        if (radio) {
             adapter_name = utils::to_string(radio.Name());
-            switch (radio.State()) {
-            case RadioState::On: adapter_state = 4; break;
-            case RadioState::Off: adapter_state = 6; break;
-            default: adapter_state = 0; break;
-            }
-            break;
+            adapter_state = RadioStateToAdapterState(radio.State());
         }
+
         flutter::EncodableMap response = {};
         response[flutter::EncodableValue("adapter_state")] = flutter::EncodableValue(adapter_state);
         response[flutter::EncodableValue("adapter_name")] = flutter::EncodableValue(adapter_name);
 
         co_await ui_thread_;
+        if (!*alive) co_return;
+        last_adapter_state_ = adapter_state;
         result->Success(flutter::EncodableValue(response));
         co_return;
     } catch (const std::exception& e) { error_msg = e.what(); }
@@ -781,8 +1059,78 @@ winrt::fire_and_forget FlutterBluePlusWinrtPlugin::GetAdapterStateAsync(std::uni
 
     if (!error_msg.empty()) {
         co_await ui_thread_;
+        if (!*alive) co_return;
         result->Error("getAdapterState", error_msg);
     }
+}
+
+winrt::fire_and_forget FlutterBluePlusWinrtPlugin::GetAdapterNameAsync(std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    auto alive = is_alive_;
+    std::string name;
+    try {
+        auto radio = co_await AcquireRadioAsync();
+        if (radio) name = utils::to_string(radio.Name());
+    } catch (...) {}
+    if (!*alive) co_return;
+
+    co_await ui_thread_;
+    if (!*alive) co_return;
+    result->Success(flutter::EncodableValue(name));
+}
+
+winrt::fire_and_forget FlutterBluePlusWinrtPlugin::IsSupportedAsync(std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    auto alive = is_alive_;
+    bool supported = false;
+    try {
+        supported = (co_await AcquireRadioAsync()) != nullptr;
+    } catch (...) {
+        supported = false;
+    }
+    if (!*alive) co_return;
+
+    co_await ui_thread_;
+    if (!*alive) co_return;
+    result->Success(flutter::EncodableValue(supported));
+}
+
+winrt::fire_and_forget FlutterBluePlusWinrtPlugin::SetRadioStateAsync(
+    bool on, std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+    auto alive = is_alive_;
+
+    bool changed = false;   // false tells FlutterBluePlus.turnOn() not to wait
+    bool accepted = false;
+    try {
+        auto radio = co_await AcquireRadioAsync();
+        if (radio) {
+            // Changing a radio's state, unlike reading it, requires access.
+            co_await Radio::RequestAccessAsync();
+
+            auto target = on ? RadioState::On : RadioState::Off;
+            if (radio.State() == target) {
+                // Already in the requested state: nothing to wait for.
+                accepted = true;
+            } else {
+                auto access = co_await radio.SetStateAsync(target);
+                accepted = (access == RadioAccessStatus::Allowed);
+                changed = accepted;
+            }
+        }
+    } catch (...) {
+        changed = false;
+        accepted = false;
+    }
+    if (!*alive) co_return;
+
+    co_await ui_thread_;
+    if (!*alive) co_return;
+
+    if (on && changed && channel_) {
+        flutter::EncodableMap response;
+        response[flutter::EncodableValue("user_accepted")] = flutter::EncodableValue(accepted);
+        channel_->InvokeMethod("OnTurnOnResponse", std::make_unique<flutter::EncodableValue>(response));
+    }
+
+    result->Success(flutter::EncodableValue(changed));
 }
 
 winrt::fire_and_forget FlutterBluePlusWinrtPlugin::GetBondedDevicesAsync(std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
@@ -1777,8 +2125,120 @@ void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flut
 
         result->Success(flutter::EncodableValue(count)); return;
     }
-    if (method == "startScan") { scan_results_cache_.clear(); watcher_.Start(); result->Success(flutter::EncodableValue(true)); return; }
-    if (method == "stopScan") { watcher_.Stop(); result->Success(flutter::EncodableValue(true)); return; }
+    if (method == "startScan") {
+        ScanFilters filters;
+        if (const auto* args = std::get_if<flutter::EncodableMap>(method_call.arguments())) {
+            auto string_list = [&](const char* key) {
+                std::vector<std::string> out;
+                auto it = args->find(flutter::EncodableValue(key));
+                if (it == args->end()) return out;
+                if (const auto* list = std::get_if<flutter::EncodableList>(&it->second)) {
+                    for (const auto& entry : *list) {
+                        if (const auto* s = std::get_if<std::string>(&entry)) out.push_back(*s);
+                    }
+                }
+                return out;
+            };
+            auto bytes_at = [](const flutter::EncodableMap& map, const char* key) {
+                std::vector<uint8_t> out;
+                auto it = map.find(flutter::EncodableValue(key));
+                if (it == map.end()) return out;
+                if (const auto* data = std::get_if<std::vector<uint8_t>>(&it->second)) out = *data;
+                return out;
+            };
+
+            filters.with_services = string_list("with_services");
+            filters.with_remote_ids = string_list("with_remote_ids");
+            filters.with_names = string_list("with_names");
+            filters.with_keywords = string_list("with_keywords");
+
+            for (auto& id : filters.with_remote_ids) {
+                std::transform(id.begin(), id.end(), id.begin(),
+                               [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+            }
+
+            auto msd_it = args->find(flutter::EncodableValue("with_msd"));
+            if (msd_it != args->end()) {
+                if (const auto* list = std::get_if<flutter::EncodableList>(&msd_it->second)) {
+                    for (const auto& entry : *list) {
+                        const auto* entry_map = std::get_if<flutter::EncodableMap>(&entry);
+                        if (!entry_map) continue;
+                        MsdFilter filter;
+                        auto id_it = entry_map->find(flutter::EncodableValue("manufacturer_id"));
+                        if (id_it != entry_map->end()) {
+                            filter.manufacturer_id = utils::from_value<int32_t>(&id_it->second) & 0xFFFF;
+                        }
+                        filter.data = bytes_at(*entry_map, "data");
+                        filter.mask = bytes_at(*entry_map, "mask");
+                        filters.with_msd.push_back(std::move(filter));
+                    }
+                }
+            }
+
+            auto sd_it = args->find(flutter::EncodableValue("with_service_data"));
+            if (sd_it != args->end()) {
+                if (const auto* list = std::get_if<flutter::EncodableList>(&sd_it->second)) {
+                    for (const auto& entry : *list) {
+                        const auto* entry_map = std::get_if<flutter::EncodableMap>(&entry);
+                        if (!entry_map) continue;
+                        ServiceDataFilter filter;
+                        auto uuid_it = entry_map->find(flutter::EncodableValue("service"));
+                        if (uuid_it != entry_map->end()) {
+                            if (const auto* s = std::get_if<std::string>(&uuid_it->second)) filter.service_uuid = *s;
+                        }
+                        filter.data = bytes_at(*entry_map, "data");
+                        filter.mask = bytes_at(*entry_map, "mask");
+                        filters.with_service_data.push_back(std::move(filter));
+                    }
+                }
+            }
+
+            auto continuous_it = args->find(flutter::EncodableValue("continuous_updates"));
+            if (continuous_it != args->end()) {
+                if (const auto* b = std::get_if<bool>(&continuous_it->second)) filters.continuous_updates = *b;
+            }
+            auto divisor_it = args->find(flutter::EncodableValue("continuous_divisor"));
+            if (divisor_it != args->end()) {
+                // Parenthesised to dodge the `max` macro from <Windows.h>.
+                filters.continuous_divisor = (std::max)(1, utils::from_value<int32_t>(&divisor_it->second));
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> scan_lock(scan_mutex_);
+            scan_filters_ = std::move(filters);
+            last_advertisement_.clear();
+            scan_counts_.clear();
+        }
+        scan_results_cache_.clear();
+
+        try {
+            // Start() throws if the watcher is already running or aborted, so
+            // restart it rather than failing a legitimate re-scan.
+            if (watcher_.Status() == BluetoothLEAdvertisementWatcherStatus::Started ||
+                watcher_.Status() == BluetoothLEAdvertisementWatcherStatus::Aborted) {
+                try { watcher_.Stop(); } catch (...) {}
+            }
+            watcher_.Start();
+        } catch (const winrt::hresult_error& e) {
+            // Most often "the radio is off / not present": report it as a
+            // failure rather than silently never producing scan results.
+            result->Error("startScan", utils::to_string(e.message()));
+            return;
+        }
+        result->Success(flutter::EncodableValue(true));
+        return;
+    }
+    if (method == "stopScan") {
+        try { watcher_.Stop(); } catch (...) {}
+        {
+            std::lock_guard<std::mutex> scan_lock(scan_mutex_);
+            last_advertisement_.clear();
+            scan_counts_.clear();
+        }
+        result->Success(flutter::EncodableValue(true));
+        return;
+    }
     if (method == "getSystemDevices") { GetSystemDevicesAsync(std::move(result)); return; }
     if (method == "getAdapterState") { GetAdapterStateAsync(std::move(result)); return; }
     if (method == "connect") {
@@ -1863,7 +2323,7 @@ void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flut
     }
     if (method == "setLogLevel") { result->Success(flutter::EncodableValue(true)); return; }
     if (method == "setOptions") { result->Success(flutter::EncodableValue(true)); return; }
-    if (method == "isSupported") { result->Success(flutter::EncodableValue(true)); return; }
+    if (method == "isSupported") { IsSupportedAsync(std::move(result)); return; }
     if (method == "requestMtu") {
         const auto* args = std::get_if<flutter::EncodableMap>(method_call.arguments());
         std::string remote_id = "";
@@ -1894,8 +2354,9 @@ void FlutterBluePlusWinrtPlugin::HandleMethodCall(const flutter::MethodCall<flut
     }
     if (method == "requestConnectionPriority") { result->Success(flutter::EncodableValue(true)); return; }
     if (method == "setPreferredPhy") { result->Success(flutter::EncodableValue(true)); return; }
-    if (method == "turnOn") { result->Success(flutter::EncodableValue(false)); return; }
-    if (method == "turnOff") { result->Success(flutter::EncodableValue(false)); return; }
+    if (method == "turnOn") { SetRadioStateAsync(true, std::move(result)); return; }
+    if (method == "turnOff") { SetRadioStateAsync(false, std::move(result)); return; }
+    if (method == "getAdapterName") { GetAdapterNameAsync(std::move(result)); return; }
     if (method == "clearGattCache") { result->Success(flutter::EncodableValue(true)); return; }
     if (method == "getPhySupport") { 
         flutter::EncodableMap response;
